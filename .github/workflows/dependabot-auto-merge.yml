@@ -3,7 +3,11 @@ name: Dependabot auto-merge
 # Turns Dependabot's routine bumps into something that lands on its own once
 # every check is green. Nothing merges without the full suite passing, cluster
 # e2e included, and major versions are deliberately left for a human.
-"on": pull_request_target
+#
+# Uses pull_request, not pull_request_target: GitHub blocks the latter on public
+# repositories by default, which failed every run at startup. The permissions
+# block below is enough to give Dependabot's read-only token write access.
+"on": pull_request
 
 permissions:
   contents: read
