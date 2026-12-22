@@ -167,12 +167,15 @@ CI is defined in `.github/workflows/ci.yml` and runs Go formatting, vet, race-en
 
 The Trivy gates run with `ignore-unfixed`, so anything they report already has an upstream fix. Two automations apply those fixes:
 
-- **`auto-remediate.yml`** (Mondays 05:00 UTC) bumps vulnerable Go modules, including indirect ones — the gap Dependabot does not cover, and where these gates usually break. It verifies the bump and re-scans before opening a PR.
+- **`auto-remediate.yml`** (Mondays 05:00 UTC) bumps vulnerable Go modules, including indirect ones that Dependabot does not cover, and the Go builder image when the standard library itself is flagged. It verifies the bump and re-scans before opening a PR.
 - **`dependabot-auto-merge.yml`** enables auto-merge on Dependabot's patch and minor updates. Major bumps are left for a human.
 
 Neither merges anything without the full CI suite passing.
 
-> **One-time setup:** `auto-remediate.yml` needs a repository secret named `AUTOMATION_TOKEN` — a fine-grained PAT with `contents: read/write` and `pull requests: read/write` on this repository. A pull request opened with the default `GITHUB_TOKEN` does not start CI, so auto-merge would never fire and the PR would sit forever. Without the secret the workflow still opens the PR; it just has to be merged by hand.
+> **One-time setup:** GitHub blocks workflows from opening pull requests until you allow it, and `auto-remediate.yml` fails at its last step without this. Do one of the following:
+>
+> - Turn on **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests**. The workflow then starts CI on its own PR itself.
+> - Add a repository secret named `AUTOMATION_TOKEN`: a fine-grained PAT with `contents: read/write` and `pull requests: read/write` on this repository.
 
 ## Troubleshooting
 

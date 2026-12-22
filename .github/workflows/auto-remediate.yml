@@ -3,6 +3,9 @@ name: Auto-remediate
 # Dependabot does not raise PRs for indirect Go modules, which is where the
 # Trivy gates actually break. The gates run with ignore-unfixed, so everything
 # they report already has an upstream fix: it can be applied mechanically.
+#
+# The image gate also fails on the Go standard library compiled into the binary,
+# which only a newer builder image fixes, so that is bumped here too.
 "on":
   schedule:
     # An hour ahead of the weekly CI scan, so a fix is usually already in
@@ -18,15 +21,15 @@ jobs:
     name: Bump vulnerable modules
     runs-on: ubuntu-latest
     permissions:
+      actions: write
       contents: write
       pull-requests: write
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
         with:
-          # Falls back to GITHUB_TOKEN, but a PR opened with that token does
-          # not start CI, so auto-merge would never fire. See the repository
-          # README for the AUTOMATION_TOKEN secret.
+          # Falls back to GITHUB_TOKEN. See the repository README for what
+          # each option needs.
           token: ${{ secrets.AUTOMATION_TOKEN || github.token }}
 
       - name: Set up Go
@@ -68,10 +71,40 @@ jobs:
           done <<< "${{ steps.scan.outputs.packages }}"
           go mod tidy
 
+      - name: Scan the image for a vulnerable Go standard library
+        id: stdlib
+        run: |
+          docker build -q -t remediate:before .
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:latest image --scanners vuln \
+            --severity HIGH,CRITICAL --ignore-unfixed --format json \
+            remediate:before > /tmp/image.json
+          count="$(jq '[ .Results[]?.Vulnerabilities[]? | select(.PkgName == "stdlib") ] | length' /tmp/image.json)"
+          echo "stdlib vulnerabilities: $count"
+          if [ "$count" -eq 0 ]; then
+            echo "found=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Newest patch release of the minor version already in use.
+          current="$(sed -nE 's/^FROM golang:([0-9.]+)-alpine.*/\1/p' Dockerfile)"
+          minor="$(echo "$current" | cut -d. -f1,2)"
+          latest="$(curl -fsSL 'https://go.dev/dl/?mode=json' \
+            | jq -r --arg m "go$minor." '[ .[].version | select(startswith($m)) ][0] // empty' \
+            | sed 's/^go//')"
+          if [ -z "$latest" ] || [ "$latest" = "$current" ]; then
+            echo "::error::golang:$current-alpine is vulnerable and Go $minor has no newer patch release; bump the minor version by hand"
+            exit 1
+          fi
+          sed -i "s/^FROM golang:$current-alpine/FROM golang:$latest-alpine/" Dockerfile
+          echo "bumped builder image $current -> $latest"
+          echo "found=true" >> "$GITHUB_OUTPUT"
+          echo "bump=golang builder image $current -> $latest" >> "$GITHUB_OUTPUT"
+
       # If a bump breaks the build or the tests, stop and leave the repo alone:
       # that is the case a human needs to look at.
       - name: Verify the bump
-        if: steps.scan.outputs.found == 'true'
+        if: steps.scan.outputs.found == 'true' || steps.stdlib.outputs.found == 'true'
         run: |
           gofmt -l .
           test -z "$(gofmt -l .)"
@@ -79,39 +112,49 @@ jobs:
           go test -race ./...
 
       - name: Confirm the gate is actually clear
-        if: steps.scan.outputs.found == 'true'
+        if: steps.scan.outputs.found == 'true' || steps.stdlib.outputs.found == 'true'
         run: |
           docker run --rm -v "$PWD:/src" -w /src aquasec/trivy:latest \
             fs --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
             --exit-code 1 .
+          docker build -q -t remediate:after .
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:latest image --scanners vuln \
+            --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 \
+            remediate:after
 
       - name: Open a pull request
-        if: steps.scan.outputs.found == 'true'
+        if: steps.scan.outputs.found == 'true' || steps.stdlib.outputs.found == 'true'
         env:
           GH_TOKEN: ${{ secrets.AUTOMATION_TOKEN || github.token }}
-          PACKAGES: ${{ steps.scan.outputs.packages }}
+          DISPATCH_TOKEN: ${{ github.token }}
+          HAS_PAT: ${{ secrets.AUTOMATION_TOKEN != '' }}
+          PACKAGES: |
+            ${{ steps.scan.outputs.packages }}
+            ${{ steps.stdlib.outputs.bump }}
         run: |
           if git diff --quiet; then
             echo "nothing changed after the bump; nothing to open"
             exit 0
           fi
 
-          branch="auto/remediate-$(date +%Y%m%d)"
+          # One fixed branch, so a failed week never leaves a stale one behind.
+          branch="auto/remediate"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -b "$branch"
-          git add go.mod go.sum
+          git add go.mod go.sum Dockerfile
           git commit \
             -m "fix(deps): bump modules flagged by the Trivy gate" \
             -m "Applied automatically. Everything the gate reports has an upstream fix available, because it runs with ignore-unfixed." \
             -m "Bumped:" -m "$PACKAGES" \
             -m "gofmt, go vet, go test -race and a clean re-scan all passed before this was committed."
-          git push -u origin "$branch"
+          git push --force -u origin "$branch"
 
           {
             echo "Opened automatically by the Auto-remediate workflow."
             echo
-            echo "Modules bumped:"
+            echo "Bumped:"
             echo '```'
             echo "$PACKAGES"
             echo '```'
@@ -121,9 +164,18 @@ jobs:
             echo "suite, cluster e2e included."
           } > /tmp/pr-body.md
 
-          gh pr create \
-            --title "fix(deps): bump modules flagged by the Trivy gate" \
-            --body-file /tmp/pr-body.md
+          if [ -z "$(gh pr list --head "$branch" --state open --json number --jq '.[].number')" ]; then
+            gh pr create \
+              --title "fix(deps): bump modules flagged by the Trivy gate" \
+              --body-file /tmp/pr-body.md
+          fi
 
-          gh pr merge --auto --squash \
+          # Events from GITHUB_TOKEN do not start CI, with the exception of
+          # workflow_dispatch. Its checks land on the same commit, so they
+          # satisfy branch protection.
+          if [ "$HAS_PAT" != "true" ]; then
+            GH_TOKEN="$DISPATCH_TOKEN" gh workflow run ci.yml --ref "$branch"
+          fi
+
+          gh pr merge "$branch" --auto --squash \
             || echo "::warning::could not enable auto-merge; merge this PR manually"
